@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Space Flap — Play on Mobile</title>
+<style>
+  :root{--bg:#02021a;--ship:#ffcc00;--pipe:#2dd4bf;--txt:#e6f0ff}
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial}
+  body{background:linear-gradient(180deg,#001032 0%, #02021a 100%);display:flex;align-items:center;justify-content:center;color:var(--txt)}
+  .wrap{width:100%;max-width:720px;height:100vh;display:flex;flex-direction:column}
+  header{padding:10px 16px;text-align:center}
+  canvas{background:transparent;display:block;width:100%;height:calc(100% - 100px);touch-action:none}
+  footer{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;gap:10px}
+  .btn{background:#fff1;border-radius:10px;padding:8px 12px;color:#012;cursor:pointer;border:1px solid rgba(255,255,255,0.06)}
+  .score{font-size:18px;font-weight:700}
+  .centerMsg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;color:var(--txt)}
+  .big{font-size:20px;font-weight:800;letter-spacing:1px}
+  .small{font-size:13px;opacity:0.9}
+  .muted{opacity:0.6;font-size:12px}
+  .topbar{display:flex;gap:10px;align-items:center;justify-content:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="topbar">
+      <div class="big">Space Flap</div>
+    </div>
+    <div class="muted">Tap anywhere to flap — avoid the asteroids</div>
+  </header>
+
+  <div style="position:relative;flex:1">
+    <canvas id="game"></canvas>
+    <div id="overlay" class="centerMsg" style="display:none">
+      <div id="msgTitle" class="big"></div>
+      <div id="msgSub" class="small" style="margin-top:8px"></div>
+      <div style="margin-top:12px">
+        <button id="restart" class="btn">Restart</button>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <div class="score">Score: <span id="score">0</span></div>
+    <div>
+      <button id="mute" class="btn">🔊</button>
+    </div>
+  </footer>
+</div>
+
+<script>
+// Mobile-friendly Flappy-like game
+(() => {
+  const canvas = document.getElementById('game');
+  const overlay = document.getElementById('overlay');
+  const msgTitle = document.getElementById('msgTitle');
+  const msgSub = document.getElementById('msgSub');
+  const restartBtn = document.getElementById('restart');
+  const scoreEl = document.getElementById('score');
+  const muteBtn = document.getElementById('mute');
+  let muted = false;
+
+  // Resize canvas to device pixel ratio for crispness
+  function fitCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(canvas.clientWidth * dpr);
+    canvas.height = Math.floor(canvas.clientHeight * dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+
+  const ctx = canvas.getContext('2d');
+  let W, H;
+  function updateWH(){ W = canvas.clientWidth; H = canvas.clientHeight; }
+
+  // Game state
+  let ship = { x:90, y:150, vy:0, radius:14 };
+  let gravity = 900; // px/s^2
+  let flapImpulse = -300; // px/s
+  let obstacles = [];
+  let spawnTimer = 0;
+  let spawnInterval = 1.25; // seconds
+  let pipeGap = 140;
+  let speed = 140; // px/s
+  let lastTime = 0;
+  let running = false;
+  let score = 0;
+  let highScore = 0;
+
+  // Sound using WebAudio
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  function ensureAudio() {
+    if(!audioCtx) audioCtx = new AudioCtx();
+  }
+  function beep(freq, dur=0.06, vol=0.08) {
+    if(muted) return;
+    ensureAudio();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine';
+    o.frequency.value = freq;
+    g.gain.value = vol;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    o.stop(audioCtx.currentTime + dur);
+  }
+
+  function resetGame() {
+    ship.y = H/2;
+    ship.vy = 0;
+    obstacles = [];
+    spawnTimer = 0.8;
+    score = 0;
+    speed = 140;
+    running = true;
+    overlay.style.display = 'none';
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+  }
+
+  function gameOver() {
+    running = false;
+    overlay.style.display = 'block';
+    msgTitle.textContent = 'Game Over';
+    msgSub.textContent = `Score: ${score}  •  Best: ${Math.max(score, highScore)}`;
+    highScore = Math.max(score, highScore);
+    beep(120,0.18,0.14);
+  }
+
+  function spawnObstacle() {
+    const minTop = 60;
+    const maxTop = H - 60 - pipeGap;
+    const top = Math.random() * (maxTop - minTop) + minTop;
+    const w = 48;
+    obstacles.push({
+      x: W + w,
+      top: top,
+      bottom: top + pipeGap,
+      w: w,
+      passed: false
+    });
+  }
+
+  function rectCircleColliding(circle, rect) {
+    // rect: {x,y,w,h}
+    const distX = Math.abs(circle.x - (rect.x + rect.w/2));
+    const distY = Math.abs(circle.y - (rect.y + rect.h/2));
+    if (distX > (rect.w/2 + circle.radius)) return false;
+    if (distY > (rect.h/2 + circle.radius)) return false;
+    if (distX <= (rect.w/2)) return true;
+    if (distY <= (rect.h/2)) return true;
+    const dx = distX - rect.w/2;
+    const dy = distY - rect.h/2;
+    return (dx*dx + dy*dy <= (circle.radius*circle.radius));
+  }
+
+  function loop(timestamp) {
+    if(!running) return;
+    const dt = Math.min(0.05, (timestamp - lastTime)/1000);
+    lastTime = timestamp;
+
+    // physics
+    ship.vy += gravity * dt;
+    ship.y += ship.vy * dt;
+
+    // spawn
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnObstacle();
+      spawnTimer = spawnInterval;
+      // gradually reduce gap/speed over time
+      if (spawnInterval > 0.9) spawnInterval -= 0.005;
+      speed += 0.5;
+    }
+
+    // move obstacles
+    for (let i = obstacles.length -1; i >=0; i--) {
+      const ob = obstacles[i];
+      ob.x -= speed * dt;
+      // scoring
+      if (!ob.passed && ob.x + ob.w < ship.x - 10) {
+        ob.passed = true;
+        score += 1;
+        scoreEl.textContent = score;
+        beep(900 - Math.min(score*6,600), 0.04, 0.06);
+      }
+      // remove off-screen
+      if (ob.x + ob.w < -50) obstacles.splice(i,1);
+    }
+
+    // collisions with ground/ceiling
+    if (ship.y - ship.radius < 0) {
+      ship.y = ship.radius;
+      ship.vy = 0;
+    }
+    if (ship.y + ship.radius > H) {
+      gameOver();
+      return;
+    }
+
+    // obstacle collisions
+    for (const ob of obstacles) {
+      const topRect = { x: ob.x, y: 0, w: ob.w, h: ob.top };
+      const bottomRect = { x: ob.x, y: ob.bottom, w: ob.w, h: H - ob.bottom };
+      if (rectCircleColliding(ship, topRect) || rectCircleColliding(ship, bottomRect)) {
+        gameOver();
+        return;
+      }
+    }
+
+    // draw
+    draw();
+
+    requestAnimationFrame(loop);
+  }
+
+  function draw() {
+    // clear
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    // background stars
+    const g = ctx;
+    g.save();
+    g.fillStyle = '#001234';
+    g.fillRect(0,0,W,H);
+
+    // stars (simple)
+    for (let i=0;i<40;i++) {
+      const sx = (i*123) % W;
+      const sy = (i*71 + Math.floor(score*3)) % H;
+      const r = (i%7===0)?2:1;
+      g.fillStyle = (i%5===0)?'#a8fffa':'#9fb7ff';
+      g.beginPath(); g.arc(sx, sy, r, 0, Math.PI*2); g.fill();
+    }
+
+    // draw ship (simple rocket)
+    g.translate(ship.x, ship.y);
+    g.rotate(Math.max(-0.6, Math.min(0.6, ship.vy / 700)));
+    // body
+    g.fillStyle = '#ffcc00';
+    g.beginPath(); g.ellipse(0,0,ship.radius*0.9,ship.radius,0,0,Math.PI*2); g.fill();
+    // nose
+    g.fillStyle = '#ff8c42';
+    g.beginPath(); g.moveTo(ship.radius*0.9,0); g.lineTo(ship.radius*1.8, -8); g.lineTo(ship.radius*1.8, 8); g.closePath(); g.fill();
+    // window
+    g.fillStyle = '#0b3b51';
+    g.beginPath(); g.arc(-3,0,5,0,Math.PI*2); g.fill();
+    // flame if moving up
+    if (ship.vy > 40) {
+      g.fillStyle = 'rgba(255,90,20,0.9)';
+      g.beginPath(); g.ellipse(-ship.radius-6, 0, 6 + (ship.vy/60), 6, 0, 0, Math.PI*2); g.fill();
+    }
+    g.setTransform(1,0,0,1,0,0);
+
+    // draw obstacles (asteroid columns)
+    for (const ob of obstacles) {
+      // top
+      drawAsteroidColumn(ob.x, 0, ob.w, ob.top);
+      // bottom
+      drawAsteroidColumn(ob.x, ob.bottom, ob.w, H - ob.bottom);
+    }
+
+    // HUD - score big in center top
+    g.fillStyle = 'rgba(230,240,255,0.9)';
+    g.font = '700 28px system-ui, -apple-system, Roboto, Arial';
+    g.textAlign = 'center';
+    g.fillText(score, W/2, 48);
+    g.restore();
+  }
+
+  function drawAsteroidColumn(x,y,w,h) {
+    const g = ctx;
+    // column background
+    g.fillStyle = '#173f3a';
+    g.fillRect(x, y, w, h);
+    // asteroid texture (simple circles)
+    const count = Math.max(3, Math.floor(h/24));
+    for (let i=0;i<count;i++) {
+      const cx = x + (i%2===0?10: w-12);
+      const cy = y + (i+1) * (h/count) - 6 + (i%3)*4;
+      const rad = 8 + (i%3)*2;
+      g.fillStyle = '#2dd4bf';
+      g.beginPath(); g.arc(cx, cy, rad, 0, Math.PI*2); g.fill();
+      g.fillStyle = '#0f6b64';
+      g.beginPath(); g.arc(cx-3, cy-3, Math.max(3,rad-4), 0, Math.PI*2); g.fill();
+    }
+  }
+
+  // input
+  function flap() {
+    if(!running) {
+      resetGame();
+      return;
+    }
+    ship.vy = flapImpulse;
+    beep(1200,0.04,0.06);
+  }
+
+  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); flap(); }, {passive:false});
+  canvas.addEventListener('mousedown', (e) => { flap(); });
+
+  // initial setup
+  function init() {
+    updateWH();
+    fitCanvas();
+    ship.x = Math.max(60, W*0.18);
+    ship.y = H/2;
+    // show overlay instructions
+    overlay.style.display = 'block';
+    msgTitle.textContent = 'Tap to Start';
+    msgSub.textContent = 'Avoid the asteroid columns. Tap to flap.';
+    restartBtn.style.display = 'inline-block';
+    restartBtn.onclick = () => { resetGame(); };
+    muteBtn.onclick = () => { muted = !muted; muteBtn.textContent = muted ? '🔈' : '🔊'; };
+    window.addEventListener('resize', () => { fitCanvas(); updateWH(); });
+    // Start paused
+    running = false;
+    scoreEl.textContent = score;
+    // start a tiny animation so canvas paints once
+    draw();
+  }
+
+  // hook overlay click to start too
+  overlay.addEventListener('click', (e)=>{ if(!running) resetGame(); });
+
+  // allow keyboard for desktop testing
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') { e.preventDefault(); flap(); }
+    if (e.code === 'KeyR') resetGame();
+  });
+
+  // initialize sizes after DOM paints
+  setTimeout(()=>{ updateWH(); fitCanvas(); init(); }, 30);
+
+})();
+</script>
+</body>
+</html>
